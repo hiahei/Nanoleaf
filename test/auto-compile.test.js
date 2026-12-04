@@ -52,3 +52,27 @@ test('edits during a build queue one follow-up without starting a parallel build
   ctx.runDueAutoCompile();
   assert.deepEqual(calls, [true]);
 });
+
+test('entering a project compiles the loaded document once only when enabled', async () => {
+  const open = app.slice(app.indexOf('async function openProject('), app.indexOf('async function browseProject('));
+  for (const enabled of [true, false]) {
+    const { ctx, calls, tick } = fixture();
+    ctx.state.activePath = null;
+    ctx.elements.autoCompileToggle.checked = enabled;
+    for (const key of ['currentProjectName', 'workspacePath', 'compilerStatus', 'projectHome', 'editorApp']) {
+      ctx.elements[key] = {};
+    }
+    Object.assign(ctx, {
+      document: {}, confirmDiscard: () => true,
+      api: async () => ({ project: { id: 'p', mainFile: 'main.tex' } }),
+      resetEditorState() {}, loadCodexHistoryForProject() {}, applyNetworkConfig() {},
+      updateProjectUrl() {}, requestAnimationFrame() {}, restorePanelLayout() {}, loadProjects() {},
+      refreshFiles: async initial => { assert.equal(initial, true); ctx.state.activePath = 'main.tex'; },
+      showToast: assert.fail,
+    });
+    await vm.runInContext(open + '\nopenProject("p")', ctx);
+    assert.deepEqual(calls, enabled ? [true] : []);
+    tick();
+    assert.deepEqual(calls, enabled ? [true] : []);
+  }
+});

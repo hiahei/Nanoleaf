@@ -1699,6 +1699,9 @@ async function openProject(projectId) {
     updateProjectUrl(data.project.id);
     requestAnimationFrame(restorePanelLayout);
     await refreshFiles(true);
+    if (state.activeProject?.id === projectId && elements.autoCompileToggle.checked) {
+      requestAutoCompileNow();
+    }
     await loadProjects();
   } catch (error) {
     showToast(error.message, true);
@@ -4661,14 +4664,16 @@ function runDueAutoCompile() {
   }
 }
 
+function requestAutoCompileNow() {
+  cancelAutoCompile();
+  autoCompileDue = true;
+  runDueAutoCompile();
+}
+
 function scheduleAutoCompile() {
   cancelAutoCompile();
   if (!elements.autoCompileToggle.checked || !state.mainDocument || !state.activePath) return;
-  autoCompileTimer = setTimeout(() => {
-    autoCompileTimer = null;
-    autoCompileDue = true;
-    runDueAutoCompile();
-  }, 2000);
+  autoCompileTimer = setTimeout(requestAutoCompileNow, 2000);
 }
 
 async function compileDocument(automatic = false) {
