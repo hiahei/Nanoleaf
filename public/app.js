@@ -53,6 +53,7 @@ const elements = {
   activeFile: document.querySelector('#activeFile'),
   addPathButton: document.querySelector('#addPathButton'),
   compileButton: document.querySelector('#compileButton'),
+  autoCompileToggle: document.querySelector('#autoCompileToggle'),
   compileLog: document.querySelector('#compileLog'),
   compileTime: document.querySelector('#compileTime'),
   compilerStatus: document.querySelector('#compilerStatus'),
@@ -1253,6 +1254,7 @@ async function startDocumentCollaboration(filePath) {
 }
 
 function stopDocumentCollaboration() {
+  cancelAutoCompile();
   const session = collaborationState.session;
   if (!session) {
     setCollaborationStatus(state.config?.lan?.enabled ? 'ready' : 'local', []);
@@ -2445,9 +2447,9 @@ async function openFile(file, force = false, revealInTree = true, selectForCompi
   state.selectedPath = data.path;
   if (revealInTree) expandFileParents(data.path);
   state.savedContent = data.content;
+  codeEditor.setReadOnly(true);
   codeEditor.setValue(data.content, -1);
   codeEditor.session.getUndoManager().reset();
-  codeEditor.setReadOnly(true);
   setEditorMode(data.path);
   elements.activeFile.textContent = data.path;
   const fileName = data.path.split('/').at(-1);
@@ -2483,13 +2485,16 @@ async function saveFile(silent = false) {
 
   elements.saveStatus.textContent = '正在保存…';
   try {
+    const projectId = state.activeProject?.id;
+    const path = state.activePath;
     const content = codeEditor.getValue();
     await api('/api/file', {
       method: 'PUT',
       body: JSON.stringify({ path: state.activePath, content }),
     });
+    if (projectId !== state.activeProject?.id || path !== state.activePath) return false;
     state.savedContent = content;
-    setDirty(false);
+    setDirty(codeEditor.getValue() !== content);
     if (!silent) showToast(`已保存 ${state.activePath}`);
     return true;
   } catch (error) {
@@ -4636,13 +4641,48 @@ async function jumpPdfToSource(event) {
   }
 }
 
-async function compileDocument() {
+const autoCompileKey = 'nanoleaf.autoCompile.v1';
+let autoCompileTimer = null;
+let autoCompileDue = false;
+let editorRevision = 0;
+
+function cancelAutoCompile() {
+  clearTimeout(autoCompileTimer);
+  autoCompileTimer = null;
+  autoCompileDue = false;
+}
+
+function runDueAutoCompile() {
+  if (!autoCompileDue || state.compileRunning) return;
+  autoCompileDue = false;
+  if (elements.autoCompileToggle.checked && state.activeProject && state.activePath
+      && state.mainDocument && state.config?.service?.active !== false) {
+    void compileDocument(true);
+  }
+}
+
+function scheduleAutoCompile() {
+  cancelAutoCompile();
+  if (!elements.autoCompileToggle.checked || !state.mainDocument || !state.activePath) return;
+  autoCompileTimer = setTimeout(() => {
+    autoCompileTimer = null;
+    autoCompileDue = true;
+    runDueAutoCompile();
+  }, 2000);
+}
+
+async function compileDocument(automatic = false) {
   if (!state.mainDocument) {
     showToast('工作区中没有可以编译的 .tex 文件。', true);
     return false;
   }
   if (state.compileRunning) return false;
 
+  cancelAutoCompile();
+  const revision = editorRevision;
+  const projectId = state.activeProject?.id;
+  const mainFile = state.mainDocument;
+  const currentTarget = () => projectId === state.activeProject?.id && mainFile === state.mainDocument;
   state.compileRunning = true;
   setCompileButtonRunning(true);
   elements.compileTime.textContent = '正在保存并编译';
@@ -4650,6 +4690,7 @@ async function compileDocument() {
 
   try {
     const saved = await saveFile(true);
+    if (!currentTarget()) return false;
     if (!saved) {
       elements.compileTime.textContent = '保存失败';
       return false;
@@ -4659,6 +4700,7 @@ async function compileDocument() {
       method: 'POST',
       body: JSON.stringify({ mainFile: state.mainDocument }),
     });
+    if (!currentTarget()) return false;
     elements.compileLog.textContent = result.output || '编译完成。';
     codexState.compileLogAvailable = true;
     updateCodexContext();
@@ -4674,25 +4716,29 @@ async function compileDocument() {
     });
     elements.previewEmpty.hidden = true;
     switchPreview('pdf');
-    state.compileStale = false;
+    state.compileStale = editorRevision !== revision;
     state.selectedPath = state.activePath;
     renderFileTree();
     const previewLoaded = await loadPdfPreview(pdfUrl, state.mainDocument, '', previousPdfView);
-    if (previewLoaded) showToast(`干净编译成功 · ${result.compiler}`);
+    if (previewLoaded && !automatic) showToast(`干净编译成功 · ${result.compiler}`);
     return previewLoaded;
   } catch (error) {
+    if (!currentTarget()) return false;
     const result = error.data || {};
     elements.compileLog.textContent = result.output || error.message;
     codexState.compileLogAvailable = true;
     updateCodexContext();
     renderDiagnostics(result.diagnostics || [{ level: 'error', message: error.message }]);
     elements.compileTime.textContent = '编译失败';
-    switchPreview('log');
-    showToast('编译失败，请查看日志。', true);
+    if (!automatic) {
+      switchPreview('log');
+      showToast('编译失败，请查看日志。', true);
+    }
     return false;
   } finally {
     state.compileRunning = false;
     setCompileButtonRunning(false);
+    runDueAutoCompile();
   }
 }
 
@@ -4773,6 +4819,8 @@ async function initialize() {
 }
 
 codeEditor.session.on('change', () => {
+  editorRevision++;
+  if (!codeEditor.getReadOnly() && !collaborationState.session?.applyingRemote) scheduleAutoCompile();
   const changed = codeEditor.getValue() !== state.savedContent;
   if (changed) state.compileStale = true;
   setDirty(changed);
@@ -4826,7 +4874,14 @@ elements.editorFindNext.addEventListener('click', () => {
 elements.editorFindClose.addEventListener('click', () => closeEditorFindbar());
 elements.homeThemeButton.addEventListener('click', toggleTheme);
 elements.editorThemeButton.addEventListener('click', toggleTheme);
-elements.compileButton.addEventListener('click', compileDocument);
+elements.compileButton.addEventListener('click', () => compileDocument());
+try { elements.autoCompileToggle.checked = localStorage.getItem(autoCompileKey) === 'true'; } catch {}
+elements.autoCompileToggle.addEventListener('change', () => {
+  const enabled = elements.autoCompileToggle.checked;
+  try { localStorage.setItem(autoCompileKey, String(enabled)); } catch {}
+  if (enabled && state.dirty) scheduleAutoCompile();
+  else cancelAutoCompile();
+});
 elements.sourceToPdfButton.addEventListener('click', jumpSourceToPdf);
 elements.refreshButton.addEventListener('click', refreshWorkspace);
 elements.newFileButton.addEventListener('click', () => {

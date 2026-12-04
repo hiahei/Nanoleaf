@@ -839,6 +839,16 @@ h1 {
   font-size: 12px;
 }
 
+.auto-compile {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  font-size: 13px;
+}
+.auto-compile input { margin: 0; accent-color: #176b5a; }
+
 .topbar .status-pill {
   min-height: 27px;
   padding: 0 8px;
