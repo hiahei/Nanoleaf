@@ -23,6 +23,10 @@ const LAN_SETTINGS_FILE = path.join(DATA_ROOT, 'lan-settings.json');
 const SERVICE_SETTINGS_FILE = path.join(DATA_ROOT, 'service-settings.json');
 const PROFILE_SETTINGS_FILE = path.join(DATA_ROOT, 'profile-settings.json');
 const CODEX_SETTINGS_FILE = path.join(DATA_ROOT, 'codex-settings.json');
+const OVERLEAF_SYNC_ROOT = path.join(DATA_ROOT, 'overleaf-sync');
+const OVERLEAF_AUTH_FILE = path.join(OVERLEAF_SYNC_ROOT, '.olauth');
+const OVERLEAF_SYNC_EXE = path.join(OVERLEAF_SYNC_ROOT, 'venv', 'Scripts', 'ols.exe');
+const OVERLEAF_SYNC_PYTHON = path.join(OVERLEAF_SYNC_ROOT, 'venv', 'Scripts', 'python.exe');
 const SERVICE_PID_FILE = path.join(DATA_ROOT, 'nanoleaf.pid');
 const HOST = process.env.NANOLEAF_HOST || '127.0.0.1';
 const PORT = Number(process.env.NANOLEAF_PORT || 4177);
@@ -95,12 +99,15 @@ const mimeTypes = {
 let compileInProgress = false;
 let browseInProgress = false;
 const compileHistory = new Map();
+const MAX_COMPILE_HISTORY = 24;
 let projectRegistry = null;
 let lanSettings = null;
 let collaborationServer = null;
 let serviceSettings = null;
 let profileSettings = null;
 let codexSettings = null;
+let overleafLoginProcess = null;
+let overleafLoginAuthFile = null;
 const codexService = createCodexService({
   attachmentRoot: path.join(DATA_ROOT, 'codex-attachments'),
 });
@@ -326,7 +333,213 @@ function projectView(project) {
   return {
     ...project,
     exists: fs.existsSync(project.path),
+    compilerChoice: ['auto', 'xelatex', 'lualatex', 'pdflatex'].includes(project.compilerChoice)
+      ? project.compilerChoice
+      : 'auto',
+    overleaf: project.overleaf
+      ? {
+        projectName: String(project.overleaf.projectName || ''),
+        projectId: String(project.overleaf.projectId || ''),
+        projectUrl: String(project.overleaf.projectUrl || ''),
+        lastSyncAt: project.overleaf.lastSyncAt || null,
+        lastSyncDirection: project.overleaf.lastSyncDirection || null,
+        lastSyncOk: project.overleaf.lastSyncOk === true,
+      }
+      : null,
   };
+}
+
+function overleafProjectId(value = '') {
+  const match = String(value).match(/\/project\/([A-Za-z0-9]+)/i);
+  return match ? match[1] : '';
+}
+
+function overleafProjectUrl(projectId = '') {
+  return projectId ? `https://www.overleaf.com/project/${projectId}` : '';
+}
+
+function overleafStatus(project) {
+  const configured = project?.overleaf?.projectName && fs.existsSync(OVERLEAF_AUTH_FILE);
+  let authUpdatedAt = null;
+  try {
+    authUpdatedAt = fs.statSync(OVERLEAF_AUTH_FILE).mtime.toISOString();
+  } catch {
+    // The login file is not present yet.
+  }
+  return {
+    configured: Boolean(project?.overleaf?.projectName),
+    authenticated: fs.existsSync(OVERLEAF_AUTH_FILE),
+    loginInProgress: Boolean(overleafLoginProcess),
+    authUpdatedAt,
+    ready: Boolean(configured && fs.existsSync(OVERLEAF_SYNC_EXE)),
+    projectName: String(project?.overleaf?.projectName || ''),
+    projectId: String(project?.overleaf?.projectId || ''),
+    projectUrl: String(project?.overleaf?.projectUrl || ''),
+    lastSyncAt: project?.overleaf?.lastSyncAt || null,
+    lastSyncDirection: project?.overleaf?.lastSyncDirection || null,
+    lastSyncOk: project?.overleaf?.lastSyncOk === true,
+  };
+}
+
+function startOverleafLogin() {
+  return new Promise((resolve, reject) => {
+    if (!fs.existsSync(OVERLEAF_SYNC_EXE)) {
+      reject(new Error('尚未安装 overleaf-sync，请先完成 Overleaf 同步初始化。'));
+      return;
+    }
+    if (overleafLoginProcess) {
+      resolve({ started: false, alreadyRunning: true });
+      return;
+    }
+    // ols asks for an interactive confirmation before overwriting an existing
+    // auth file. The login window is detached from our server and has no stdin,
+    // so use a fresh file and replace the active session only after success.
+    const loginAuthFile = path.join(
+      OVERLEAF_SYNC_ROOT,
+      `.olauth.login-${process.pid}-${Date.now()}`,
+    );
+    try {
+      fs.rmSync(loginAuthFile, { force: true });
+    } catch {
+      // The subsequent spawn will report a useful error if this path cannot be used.
+    }
+    const child = spawn(OVERLEAF_SYNC_EXE, [
+      'login',
+      '--auth-file', loginAuthFile,
+    ], {
+      cwd: OVERLEAF_SYNC_ROOT,
+      windowsHide: false,
+      stdio: 'ignore',
+      detached: true,
+    });
+    overleafLoginProcess = child;
+    overleafLoginAuthFile = loginAuthFile;
+    child.once('error', () => {
+      overleafLoginProcess = null;
+      overleafLoginAuthFile = null;
+      fs.rm(loginAuthFile, { force: true }, () => {});
+    });
+    child.once('close', (code) => {
+      overleafLoginProcess = null;
+      overleafLoginAuthFile = null;
+      if (code === 0 && fs.existsSync(loginAuthFile)) {
+        try {
+          fs.copyFileSync(loginAuthFile, OVERLEAF_AUTH_FILE);
+        } catch {
+          // Keep the old session if replacing it fails.
+        }
+      }
+      fs.rm(loginAuthFile, { force: true }, () => {});
+    });
+    child.unref();
+    resolve({ started: true, alreadyRunning: false });
+  });
+}
+
+async function ensureOverleafIgnore(projectRoot) {
+  const ignorePath = path.join(projectRoot, '.olignore');
+  if (fs.existsSync(ignorePath)) return;
+  const defaults = [
+    '*.aux', '*.bbl', '*.bcf', '*.blg', '*.fdb_latexmk', '*.fls', '*.lof',
+    '*.log', '*.lot', '*.out', '*.run.xml', '*.synctex.gz', '*.toc',
+    '.tex-build/*',
+  ];
+  await fsp.writeFile(ignorePath, `${defaults.join('\n')}\n`, 'utf8');
+}
+
+function resolveOverleafProjectName(project) {
+  const configuredName = String(project.overleaf?.projectName || '').trim();
+  const projectId = String(project.overleaf?.projectId || '').trim();
+  if (!projectId || !fs.existsSync(OVERLEAF_SYNC_PYTHON)) return Promise.resolve(configuredName);
+  const script = [
+    'import sys',
+    'from olsync.olsync import load_client',
+    'client = load_client(sys.argv[1])',
+    'project_id = sys.argv[2]',
+    'matches = [item for item in client.all_projects() if item.get("id") == project_id]',
+    'print(matches[0].get("name", "") if matches else "")',
+  ].join('; ');
+  return new Promise((resolve) => {
+    const child = spawn(OVERLEAF_SYNC_PYTHON, [
+      '-c', script,
+      OVERLEAF_AUTH_FILE,
+      projectId,
+    ], { cwd: OVERLEAF_SYNC_ROOT, windowsHide: true });
+    let output = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      resolve(configuredName);
+    }, 30000);
+    child.stdout.on('data', (chunk) => { output += chunk.toString(); });
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(configuredName);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const resolvedName = output.trim().split(/\r?\n/).at(-1)?.trim();
+      resolve(code === 0 ? resolvedName : configuredName);
+    });
+  });
+}
+
+async function runOverleafSync(project, direction) {
+    if (!fs.existsSync(OVERLEAF_SYNC_EXE)) {
+      throw new Error('尚未安装 overleaf-sync，请先完成 Overleaf 同步初始化。');
+    }
+    if (!fs.existsSync(OVERLEAF_AUTH_FILE)) {
+      throw new Error('尚未登录 Overleaf，请先完成 Overleaf 登录。');
+    }
+    const projectName = await resolveOverleafProjectName(project);
+    if (!projectName) throw new Error('当前 Overleaf 账号没有访问这个项目的权限，或项目链接已经失效。');
+    if (project.overleaf.projectName !== projectName) project.overleaf.projectName = projectName;
+    const args = [
+      direction === 'push' ? '--local-only' : '--remote-only',
+      '--name', projectName,
+      '--path', project.path,
+      '--auth-file', OVERLEAF_AUTH_FILE,
+      '--olignore', '.olignore',
+      '--verbose',
+    ];
+    return new Promise((resolve, reject) => {
+      const child = spawn(OVERLEAF_SYNC_EXE, args, { cwd: project.path, windowsHide: true });
+      let output = '';
+      let promptBuffer = '';
+      const handleOutput = (chunk) => {
+      const text = chunk.toString();
+      output += text;
+      promptBuffer = `${promptBuffer}${text}`.slice(-2400);
+      let answer = '';
+      if (/Should the file be \[d\]eleted, \[r\]estored or \[i\]gnored\?/i.test(promptBuffer)) {
+        // A pull keeps local-only metadata (for example AGENTS.md); a push
+        // removes remote-only files so the selected local tree wins.
+        answer = direction === 'pull' ? 'i\n' : 'd\n';
+      } else if (/Overwrite it with the version from \[[^\]]+\]\?\s*\[y\/N\]:/i.test(promptBuffer)) {
+        // The user chose a one-way operation, so the selected side wins.
+        answer = 'y\n';
+      }
+      if (answer) {
+        promptBuffer = '';
+        try { child.stdin.write(answer); } catch {
+          // The process may have exited between displaying the prompt and
+          // writing the response.
+        }
+      }
+      };
+      child.stdout.on('data', handleOutput);
+      child.stderr.on('data', handleOutput);
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error('Overleaf 同步超时，请稍后重试。'));
+      }, 180000);
+      child.on('error', (error) => { clearTimeout(timer); reject(error); });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        const cleanOutput = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').trim();
+        if (code === 0) resolve(cleanOutput);
+        else reject(new Error(cleanOutput || `Overleaf 同步失败（退出码 ${code}）。`));
+      });
+    });
 }
 
 async function saveProjectRegistry() {
@@ -595,12 +808,41 @@ function commandPath(command) {
   return null;
 }
 
-function detectCompiler() {
+function texFontEnvironment() {
+  const fontRoots = [
+    process.env.WINDIR && path.join(process.env.WINDIR, 'Fonts'),
+    path.join(APP_ROOT, 'tools', 'miktex', 'texmfs', 'install', 'fonts', 'opentype'),
+    path.join(APP_ROOT, 'tools', 'miktex', 'texmfs', 'install', 'fonts', 'truetype'),
+  ].filter((directory) => directory && fs.existsSync(directory));
+  if (fontRoots.length === 0) return {};
+  return {
+    // XeTeX/fontspec uses this search path for system and bundled fonts. The
+    // recursive `//` suffix is required by kpathsea on Windows.
+    OSFONTDIR: fontRoots.map((directory) => `${directory}//`).join(path.delimiter),
+  };
+}
+
+function detectCompiler(preferred = 'auto') {
+  if (preferred === 'xelatex') {
+    const command = commandPath('xelatex');
+    return command ? { kind: 'xelatex', command, label: 'XeLaTeX' } : null;
+  }
+  if (preferred === 'lualatex') {
+    const command = commandPath('lualatex');
+    return command ? { kind: 'lualatex', command, label: 'LuaLaTeX' } : null;
+  }
+  if (preferred === 'pdflatex') {
+    const command = commandPath('pdflatex');
+    return command ? { kind: 'pdflatex', command, label: 'pdfLaTeX' } : null;
+  }
   const pdflatex = commandPath('pdflatex');
   if (pdflatex) return { kind: 'pdflatex', command: pdflatex, label: 'pdfLaTeX' };
 
-  const latexmk = commandPath('latexmk');
-  if (latexmk) return { kind: 'latexmk', command: latexmk, label: 'latexmk + pdfLaTeX' };
+  const xelatex = commandPath('xelatex');
+  if (xelatex) return { kind: 'xelatex', command: xelatex, label: 'XeLaTeX' };
+
+  const lualatex = commandPath('lualatex');
+  if (lualatex) return { kind: 'lualatex', command: lualatex, label: 'LuaLaTeX' };
 
   const tectonic = commandPath('tectonic');
   if (tectonic) return { kind: 'tectonic', command: tectonic, label: 'Tectonic' };
@@ -651,7 +893,7 @@ function runProcess(command, args, cwd, environment = {}) {
     const startedAt = Date.now();
     const child = spawn(command, args, {
       cwd,
-      env: { ...process.env, ...environment },
+      env: { ...process.env, ...texFontEnvironment(), ...environment },
       windowsHide: true,
     });
 
@@ -757,6 +999,16 @@ function compiledArtifact(projectId, mainFile) {
   return { mainFile: normalizedMain, pdfPath: record.pdfPath, synctexPath };
 }
 
+function rememberCompileRecord(key, record) {
+  compileHistory.delete(key);
+  compileHistory.set(key, record);
+  while (compileHistory.size > MAX_COMPILE_HISTORY) {
+    const oldestKey = compileHistory.keys().next().value;
+    if (oldestKey === undefined) break;
+    compileHistory.delete(oldestKey);
+  }
+}
+
 async function prepareCleanBuildArea(buildParentDirectory, mainStem, stableBuildDirectory) {
   const runPrefix = `.${mainStem}.run-`;
   const previousPrefix = `.${mainStem}.previous-`;
@@ -797,7 +1049,7 @@ async function publishCleanBuild(stagingDirectory, stableBuildDirectory, previou
   }
 }
 
-async function compileTex(mainFile, workspaceRoot, projectId) {
+async function compileTex(mainFile, workspaceRoot, projectId, preferredCompiler = 'auto') {
   const normalizedMain = normalizeRelative(mainFile);
   if (path.extname(normalizedMain).toLowerCase() !== '.tex') {
     throw new Error('The main document must be a .tex file.');
@@ -807,11 +1059,11 @@ async function compileTex(mainFile, workspaceRoot, projectId) {
   const sourceStat = await fsp.stat(sourcePath);
   if (!sourceStat.isFile()) throw new Error('The selected main document does not exist.');
 
-  const compiler = detectCompiler();
+  const compiler = detectCompiler(preferredCompiler);
   if (!compiler) {
     const message = [
-      'No LaTeX compiler was found.',
-      'Install MiKTeX or TeX Live, then ensure latexmk or pdflatex is available in PATH.',
+      `The selected compiler is unavailable: ${preferredCompiler}.`,
+      'Choose another compiler or install the selected MiKTeX/TeX Live engine.',
     ].join('\n');
     return {
       ok: false,
@@ -843,8 +1095,9 @@ async function compileTex(mainFile, workspaceRoot, projectId) {
     let buildSteps = 1;
     let bibliographyTool = '';
 
-    if (compiler.kind === 'latexmk') {
+    if (compiler.kind === 'latexmk-xelatex') {
       const args = [
+        '-xelatex',
         '-pdf',
         '-interaction=nonstopmode',
         '-halt-on-error',
@@ -859,7 +1112,8 @@ async function compileTex(mainFile, workspaceRoot, projectId) {
       const args = ['-X', 'compile', mainName, '--outdir', buildDirectory, '--synctex'];
       commandDescription = `tectonic ${args.join(' ')}`;
       result = await runProcess(compiler.command, args, sourceDirectory);
-    } else {
+    } else if (compiler.kind === 'xelatex' || compiler.kind === 'lualatex' || compiler.kind === 'pdflatex') {
+      const engineName = compiler.kind;
       const args = [
         '-interaction=nonstopmode',
         '-halt-on-error',
@@ -868,7 +1122,7 @@ async function compileTex(mainFile, workspaceRoot, projectId) {
         `-output-directory=${buildDirectory}`,
         mainName,
       ];
-      commandDescription = `pdflatex ${args.join(' ')}`;
+      commandDescription = `${engineName} ${args.join(' ')}`;
       const runs = [await runProcess(compiler.command, args, sourceDirectory)];
 
       const auxPath = path.join(buildDirectory, `${mainStem}.aux`);
@@ -922,9 +1176,11 @@ async function compileTex(mainFile, workspaceRoot, projectId) {
       buildSteps,
       bibliographyTool: bibliographyTool || null,
       compiledAt: new Date().toISOString(),
+      sourceMtimeMs: sourceStat.mtimeMs,
+      sourceSize: sourceStat.size,
     };
 
-    compileHistory.set(`${projectId}:${normalizedMain}`, { ...record, pdfPath });
+    rememberCompileRecord(`${projectId}:${normalizedMain}`, { ...record, pdfPath });
     return record;
   } finally {
     await fsp.rm(buildDirectory, { recursive: true, force: true }).catch(() => {});
@@ -1054,6 +1310,13 @@ async function handleApi(request, response, url) {
     const body = await readJsonBody(request);
     const project = await getProject(String(body.id || ''));
     if (typeof body.name === 'string' && body.name.trim()) project.name = body.name.trim();
+    if (typeof body.compilerChoice === 'string') {
+      const compilerChoice = body.compilerChoice.trim().toLowerCase();
+      if (!['auto', 'xelatex', 'lualatex', 'pdflatex'].includes(compilerChoice)) {
+        return sendJson(response, 400, { error: 'Unsupported LaTeX compiler.' });
+      }
+      project.compilerChoice = compilerChoice;
+    }
     if (typeof body.mainFile === 'string') {
       const mainFile = normalizeRelative(body.mainFile);
       if (mainFile) {
@@ -1091,7 +1354,7 @@ async function handleApi(request, response, url) {
     const project = requestedId
       ? projects.find((item) => item.id === requestedId)
       : projects[0] || null;
-    const compiler = detectCompiler();
+    const compiler = detectCompiler(project?.compilerChoice || 'auto');
     const hostRequest = isHostRequest(request);
     return sendJson(response, 200, {
       workspace: project?.path || DEFAULT_WORKSPACE_ROOT,
@@ -1109,6 +1372,78 @@ async function handleApi(request, response, url) {
 
   const project = await projectFromRequest(request, url);
   const workspaceRoot = project.path;
+
+  if (url.pathname === '/api/overleaf') {
+    if (!isHostRequest(request)) {
+      return sendJson(response, 403, { error: 'Overleaf 同步只允许在 Nanoleaf 主机上使用。' });
+    }
+    if (request.method === 'GET') {
+      return sendJson(response, 200, { overleaf: overleafStatus(project) });
+    }
+    if (request.method === 'PUT') {
+      const body = await readJsonBody(request);
+      const projectName = String(body.projectName || '').trim().slice(0, 160);
+      if (!projectName) return sendJson(response, 400, { error: '请输入 Overleaf 项目名称。' });
+      const projectUrlInput = String(body.projectUrl || '').trim();
+      const projectId = overleafProjectId(projectUrlInput || body.projectId || project.overleaf?.projectId || '');
+      if (!projectId) return sendJson(response, 400, { error: '请粘贴有效的 Overleaf 项目链接。' });
+      project.overleaf = {
+        ...(project.overleaf || {}),
+        projectName,
+        projectId,
+        projectUrl: overleafProjectUrl(projectId),
+      };
+      await saveProjectRegistry();
+      return sendJson(response, 200, { overleaf: overleafStatus(project) });
+    }
+    return sendJson(response, 405, { error: '不支持的 Overleaf 操作。' });
+  }
+
+  if (url.pathname === '/api/overleaf/login' && request.method === 'POST') {
+    if (!isHostRequest(request)) {
+      return sendJson(response, 403, { error: 'Overleaf 登录只允许在 Nanoleaf 主机上使用。' });
+    }
+    try {
+      const result = await startOverleafLogin();
+      return sendJson(response, 202, {
+        ...result,
+        overleaf: overleafStatus(project),
+      });
+    } catch (error) {
+      return sendJson(response, 400, { error: error.message || '无法启动 Overleaf 登录窗口。' });
+    }
+  }
+
+  if (url.pathname === '/api/overleaf/sync' && request.method === 'POST') {
+    if (!isHostRequest(request)) {
+      return sendJson(response, 403, { error: 'Overleaf 同步只允许在 Nanoleaf 主机上使用。' });
+    }
+    if (!project.overleaf?.projectName) {
+      return sendJson(response, 400, { error: '请先配置 Overleaf 项目。' });
+    }
+    const body = await readJsonBody(request);
+    const direction = body.direction === 'push' ? 'push' : 'pull';
+    try {
+      await ensureOverleafIgnore(workspaceRoot);
+      const output = await runOverleafSync(project, direction);
+      const conflicts = /Warning: file <[^>]+> was changed/i.test(output);
+      project.overleaf.lastSyncAt = new Date().toISOString();
+      project.overleaf.lastSyncDirection = direction;
+      project.overleaf.lastSyncOk = true;
+      await saveProjectRegistry();
+      return sendJson(response, 200, {
+        overleaf: overleafStatus(project),
+        conflicts,
+        output: output.slice(-12000),
+      });
+    } catch (error) {
+      project.overleaf.lastSyncAt = new Date().toISOString();
+      project.overleaf.lastSyncDirection = direction;
+      project.overleaf.lastSyncOk = false;
+      await saveProjectRegistry();
+      return sendJson(response, 502, { error: error.message || 'Overleaf 同步失败。' });
+    }
+  }
 
   if (url.pathname.startsWith('/api/codex/')) {
     if (!isHostRequest(request)) {
@@ -1423,7 +1758,7 @@ async function handleApi(request, response, url) {
     const body = await readJsonBody(request);
     compileInProgress = true;
     try {
-      const result = await compileTex(body.mainFile, workspaceRoot, project.id);
+      const result = await compileTex(body.mainFile, workspaceRoot, project.id, project.compilerChoice || 'auto');
       return sendJson(response, result.ok ? 200 : 422, result);
     } finally {
       compileInProgress = false;
@@ -1528,8 +1863,18 @@ async function handleApi(request, response, url) {
     const mainFile = normalizeRelative(url.searchParams.get('main') || '');
     const record = compileHistory.get(`${project.id}:${mainFile}`);
     if (!record) return sendJson(response, 404, { error: 'No compile result is available.' });
+    const sourcePath = resolveInside(workspaceRoot, mainFile);
+    const sourceStat = await fsp.stat(sourcePath).catch(() => null);
+    const upToDate = Boolean(
+      record.ok
+      && record.pdfPath
+      && fs.existsSync(record.pdfPath)
+      && sourceStat?.isFile()
+      && record.sourceMtimeMs === sourceStat.mtimeMs
+      && record.sourceSize === sourceStat.size
+    );
     const { pdfPath: _pdfPath, ...publicRecord } = record;
-    return sendJson(response, 200, publicRecord);
+    return sendJson(response, 200, { ...publicRecord, upToDate });
   }
 
   if (request.method === 'GET' && url.pathname === '/api/pdf') {

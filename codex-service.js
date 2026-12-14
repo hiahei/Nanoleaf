@@ -10,7 +10,8 @@ const MAX_SELECTION = 40_000;
 const MAX_ACTIVE_FILE = 120_000;
 const MAX_COMPILE_LOG = 48_000;
 const MAX_RETAINED_EVENTS = 240;
-const TERMINAL_JOB_TTL = 60 * 60 * 1000;
+const TERMINAL_JOB_TTL = 20 * 60 * 1000;
+const MAX_RETAINED_JOBS = 16;
 const MAX_HISTORY_SEARCH = 120;
 const MAX_THREAD_NAME = 120;
 const MAX_MODEL_ID = 160;
@@ -672,8 +673,19 @@ class CodexService {
 
   cleanup() {
     const cutoff = Date.now() - TERMINAL_JOB_TTL;
+    const terminalJobs = [];
     for (const [id, job] of this.jobs) {
-      if (job.finishedAt && job.finishedAt < cutoff) this.jobs.delete(id);
+      if (!job.finishedAt) continue;
+      if (job.finishedAt < cutoff) {
+        this.jobs.delete(id);
+        continue;
+      }
+      terminalJobs.push([id, job.finishedAt]);
+    }
+    terminalJobs.sort((left, right) => left[1] - right[1]);
+    while (terminalJobs.length > MAX_RETAINED_JOBS) {
+      const [id] = terminalJobs.shift();
+      this.jobs.delete(id);
     }
   }
 
@@ -684,6 +696,13 @@ class CodexService {
       timestamp: new Date().toISOString(),
     };
     job.nextSequence += 1;
+    const coalescable = event.type === 'assistant' || event.type === 'file-change';
+    if (coalescable && event.messageId) {
+      const previousIndex = job.events.findIndex((item) => (
+        item.type === event.type && item.messageId === event.messageId
+      ));
+      if (previousIndex >= 0) job.events.splice(previousIndex, 1);
+    }
     job.events.push(entry);
     if (job.events.length > MAX_RETAINED_EVENTS) job.events.shift();
     for (const listener of [...job.listeners]) {
@@ -994,6 +1013,12 @@ class CodexService {
       });
     } finally {
       await this.releaseAttachments(job.attachmentIds);
+      job.listeners.clear();
+      job.fileChanges.clear();
+      job.attachmentIds = [];
+      job.attachmentPaths = [];
+      job.prompt = '';
+      job.userRequest = '';
       if (this.runningProjects.get(job.projectId) === job.id) this.runningProjects.delete(job.projectId);
     }
   }

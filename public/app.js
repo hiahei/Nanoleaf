@@ -57,6 +57,7 @@ const elements = {
   compileLog: document.querySelector('#compileLog'),
   compileTime: document.querySelector('#compileTime'),
   compilerStatus: document.querySelector('#compilerStatus'),
+  compilerSelect: document.querySelector('#compilerSelect'),
   collapseSidebarButton: document.querySelector('#collapseSidebarButton'),
   collaborationButton: document.querySelector('#collaborationButton'),
   collaborationLabel: document.querySelector('#collaborationLabel'),
@@ -137,6 +138,20 @@ const elements = {
   newFileButton: document.querySelector('#newFileButton'),
   openFolderButton: document.querySelector('#openFolderButton'),
   openTexButton: document.querySelector('#openTexButton'),
+  overleafSyncButton: document.querySelector('#overleafSyncButton'),
+  overleafDialog: document.querySelector('#overleafDialog'),
+  overleafDialogCancel: document.querySelector('#overleafDialogCancel'),
+  overleafDialogClose: document.querySelector('#overleafDialogClose'),
+  overleafDialogStatus: document.querySelector('#overleafDialogStatus'),
+  overleafForm: document.querySelector('#overleafForm'),
+  overleafAuthRefreshButton: document.querySelector('#overleafAuthRefreshButton'),
+  overleafAuthStatus: document.querySelector('#overleafAuthStatus'),
+  overleafLoginButton: document.querySelector('#overleafLoginButton'),
+  overleafProjectNameInput: document.querySelector('#overleafProjectNameInput'),
+  overleafProjectUrlInput: document.querySelector('#overleafProjectUrlInput'),
+  overleafPullButton: document.querySelector('#overleafPullButton'),
+  overleafPushButton: document.querySelector('#overleafPushButton'),
+  overleafSaveButton: document.querySelector('#overleafSaveButton'),
   pdfPanel: document.querySelector('#pdfPanel'),
   pdfPages: document.querySelector('#pdfPages'),
   pdfPreview: document.querySelector('#pdfPreview'),
@@ -219,6 +234,7 @@ const pdfPreviewState = {
   document: null,
   loadingTask: null,
   textLayerBuilders: [],
+  renderTasks: new Set(),
   renderGeneration: 0,
   renderSequence: 0,
   renderTimer: 0,
@@ -268,6 +284,7 @@ const codexState = {
   historyLoading: false,
   historyRequestSequence: 0,
   historySearchTimer: 0,
+  scrollFrame: 0,
   threadRequestSequence: 0,
   renameThreadId: '',
   workspaceFilter: '',
@@ -277,6 +294,7 @@ const codexState = {
   modelsLoading: false,
   attachments: [],
 };
+const CODEX_MAX_VISIBLE_MESSAGES = 240;
 const CODEX_REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 const CODEX_REASONING_LABELS = Object.freeze({
   minimal: 'Minimal',
@@ -1646,6 +1664,40 @@ async function loadProjects() {
   renderProjects();
 }
 
+async function restoreLatestCompilePreview() {
+  if (!state.activeProject || !state.mainDocument) return false;
+  try {
+    const result = await api(`/api/compile/latest?main=${encodeURIComponent(state.mainDocument)}`);
+    if (!result.upToDate || !result.pdfAvailable) return false;
+    if (!state.activeProject || !state.mainDocument) return false;
+
+    elements.compileLog.textContent = result.output || '已复用最近一次编译结果。';
+    codexState.compileLogAvailable = true;
+    updateCodexContext();
+    renderDiagnostics(result.diagnostics || []);
+    elements.compileTime.textContent = result.compiledAt
+      ? `已复用编译结果 · ${new Date(result.compiledAt).toLocaleString('zh-CN')}`
+      : '已复用最近一次编译结果';
+    const pdfUrl = authenticatedResourceUrl('/api/pdf', {
+      main: state.mainDocument,
+      project: state.activeProject.id,
+      t: result.compiledAt || '',
+    });
+    elements.previewEmpty.hidden = true;
+    switchPreview('pdf');
+    const loaded = await loadPdfPreview(pdfUrl, state.mainDocument, '');
+    if (loaded) {
+      state.compileStale = false;
+      state.selectedPath = state.activePath;
+      renderFileTree();
+    }
+    return loaded;
+  } catch (error) {
+    if (error.data && !String(error.message || '').includes('No compile result')) showToast(error.message, true);
+    return false;
+  }
+}
+
 function resetEditorState() {
   stopDocumentCollaboration();
   clearSourceSyncMarker();
@@ -1689,6 +1741,7 @@ async function openProject(projectId) {
 
     const config = await api('/api/config');
     applyNetworkConfig(config);
+    if (elements.compilerSelect) elements.compilerSelect.value = data.project.compilerChoice || 'auto';
     elements.currentProjectName.textContent = data.project.name;
     document.title = `Nanoleaf-${data.project.name}`;
     elements.workspacePath.textContent = config.workspace;
@@ -1697,14 +1750,170 @@ async function openProject(projectId) {
     elements.projectHome.hidden = true;
     elements.editorApp.hidden = false;
     updateProjectUrl(data.project.id);
+    await loadOverleafStatus();
     requestAnimationFrame(restorePanelLayout);
     await refreshFiles(true);
-    if (state.activeProject?.id === projectId && elements.autoCompileToggle.checked) {
+    const restored = state.activeProject?.id === projectId
+      && typeof restoreLatestCompilePreview === 'function'
+      ? await restoreLatestCompilePreview()
+      : false;
+    if (!restored && state.activeProject?.id === projectId && elements.autoCompileToggle.checked) {
       requestAutoCompileNow();
     }
     await loadProjects();
   } catch (error) {
     showToast(error.message, true);
+  }
+}
+
+function renderOverleafStatus(status = state.activeProject?.overleaf) {
+  const button = elements.overleafSyncButton;
+  if (!button) return;
+  button.hidden = state.config?.lan?.isHost === false;
+  const configured = Boolean(status?.projectName);
+  button.textContent = configured ? `Overleaf · ${status.projectName}` : '连接 Overleaf';
+  button.title = configured
+    ? `Overleaf 项目：${status.projectName}。点击选择拉取、推送或修改配置`
+    : '配置当前项目的 Overleaf 同步';
+  button.classList.toggle('configured', configured);
+}
+
+async function loadOverleafStatus() {
+  if (!state.activeProject) return null;
+  try {
+    const data = await api('/api/overleaf');
+    state.activeProject = { ...state.activeProject, overleaf: data.overleaf };
+    renderOverleafStatus(data.overleaf);
+    renderOverleafAuthStatus(data.overleaf);
+    return data.overleaf;
+  } catch (error) {
+    renderOverleafStatus(null);
+    return null;
+  }
+}
+
+function setOverleafDialogStatus(message = '', isError = false) {
+  elements.overleafDialogStatus.textContent = message;
+  elements.overleafDialogStatus.classList.toggle('error', isError);
+}
+
+function renderOverleafAuthStatus(status = {}) {
+  const authenticated = status.authenticated === true;
+  const inProgress = status.loginInProgress === true;
+  elements.overleafAuthStatus.textContent = inProgress
+    ? '登录窗口已打开，请完成登录…'
+    : authenticated ? '● 已登录 Overleaf' : '○ 未登录 Overleaf';
+  elements.overleafAuthStatus.classList.toggle('ready', authenticated && !inProgress);
+  elements.overleafAuthStatus.classList.toggle('missing', !authenticated && !inProgress);
+  elements.overleafLoginButton.textContent = authenticated ? '切换账号' : '登录 Overleaf';
+  elements.overleafLoginButton.disabled = inProgress;
+}
+
+function setOverleafDialogBusy(busy) {
+  for (const element of [
+    elements.overleafSaveButton,
+    elements.overleafPullButton,
+    elements.overleafPushButton,
+  ]) element.disabled = busy;
+  elements.overleafProjectNameInput.disabled = busy;
+  elements.overleafProjectUrlInput.disabled = busy;
+}
+
+async function saveOverleafConfiguration({ quiet = false } = {}) {
+  if (!state.activeProject) return false;
+  const projectName = elements.overleafProjectNameInput.value.trim();
+  const projectUrl = elements.overleafProjectUrlInput.value.trim();
+  if (!projectName) {
+    setOverleafDialogStatus('请输入 Overleaf 项目名称。', true);
+    elements.overleafProjectNameInput.focus();
+    return false;
+  }
+  try {
+    const data = await api('/api/overleaf', {
+      method: 'PUT',
+      body: JSON.stringify({ projectName, projectUrl }),
+    });
+    state.activeProject = { ...state.activeProject, overleaf: data.overleaf };
+    renderOverleafStatus(data.overleaf);
+    await loadProjects();
+    setOverleafDialogStatus(`已连接“${data.overleaf.projectName}”。`);
+    if (!quiet) showToast(`已保存 Overleaf 项目“${data.overleaf.projectName}”。`);
+    return true;
+  } catch (error) {
+    setOverleafDialogStatus(error.message, true);
+    if (!quiet) showToast(error.message, true);
+    return false;
+  }
+}
+
+async function openOverleafDialog() {
+  if (!state.activeProject) return;
+  const status = await loadOverleafStatus();
+  elements.overleafProjectNameInput.value = status?.projectName || '';
+  elements.overleafProjectUrlInput.value = status?.projectUrl || '';
+  renderOverleafAuthStatus(status || {});
+  setOverleafDialogStatus(status?.authenticated === false
+    ? '请先登录 Overleaf 账户。'
+    : '');
+  elements.overleafDialog.hidden = false;
+  requestAnimationFrame(() => elements.overleafProjectNameInput.focus());
+}
+
+async function startOverleafLogin() {
+  try {
+    renderOverleafAuthStatus({ ...(state.activeProject?.overleaf || {}), loginInProgress: true });
+    const data = await api('/api/overleaf/login', { method: 'POST', body: '{}' });
+    renderOverleafAuthStatus(data.overleaf);
+    setOverleafDialogStatus(data.alreadyRunning
+      ? '登录窗口已经打开，请完成登录。'
+      : '登录窗口已打开，请完成登录；完成后点击“刷新状态”。');
+  } catch (error) {
+    renderOverleafAuthStatus(state.activeProject?.overleaf || {});
+    setOverleafDialogStatus(error.message, true);
+  }
+}
+
+function closeOverleafDialog() {
+  elements.overleafDialog.hidden = true;
+  setOverleafDialogBusy(false);
+}
+
+async function syncOverleaf(direction) {
+  if (!state.activeProject) return;
+  if (!await saveOverleafConfiguration({ quiet: true })) return;
+  if (direction === 'pull' && !await confirmDiscard()) return;
+  if (direction === 'push' && !await saveFile(true)) return;
+  const button = elements.overleafSyncButton;
+  setOverleafDialogBusy(true);
+  button.disabled = true;
+  const label = direction === 'push' ? '正在推送到 Overleaf…' : '正在从 Overleaf 拉取…';
+  button.textContent = label;
+  setOverleafDialogStatus(label);
+  try {
+    const data = await api('/api/overleaf/sync', {
+      method: 'POST',
+      body: JSON.stringify({ direction }),
+    });
+    state.activeProject = { ...state.activeProject, overleaf: data.overleaf };
+    if (direction === 'pull') await refreshFiles(true);
+    renderOverleafStatus(data.overleaf);
+    const conflictMessage = direction === 'push'
+      ? '同步完成；冲突已按本地版本处理。'
+      : '同步完成；冲突已按远程版本处理，本地额外文件已保留。';
+    setOverleafDialogStatus(data.conflicts
+      ? conflictMessage
+      : (direction === 'push' ? '已推送到 Overleaf。' : '已从 Overleaf 拉取最新文件。'));
+    showToast(data.conflicts
+      ? conflictMessage
+      : (direction === 'push' ? '已推送到 Overleaf。' : '已从 Overleaf 拉取最新文件。'));
+  } catch (error) {
+    renderOverleafStatus(state.activeProject.overleaf);
+    setOverleafDialogStatus(error.message, true);
+    showToast(error.message, true);
+  } finally {
+    setOverleafDialogBusy(false);
+    button.disabled = false;
+    renderOverleafStatus(state.activeProject.overleaf);
   }
 }
 
@@ -3335,12 +3544,14 @@ async function renameCodexThread() {
 }
 
 function scrollCodexMessages() {
-  requestAnimationFrame(() => {
+  if (codexState.scrollFrame) return;
+  codexState.scrollFrame = requestAnimationFrame(() => {
+    codexState.scrollFrame = 0;
     elements.codexMessages.scrollTop = elements.codexMessages.scrollHeight;
   });
 }
 
-function renderCodexMessageBody(body, text) {
+function renderCodexMessageBody(body, text, renderMath = true) {
   const source = String(text || '');
   body.replaceChildren();
 
@@ -3373,7 +3584,7 @@ function renderCodexMessageBody(body, text) {
     body.append(document.createTextNode(source.slice(sourceOffset)));
   }
 
-  if (typeof window.renderMathInElement !== 'function') return;
+  if (!renderMath || typeof window.renderMathInElement !== 'function') return;
   try {
     window.renderMathInElement(body, {
       delimiters: CODEX_MATH_DELIMITERS,
@@ -3397,7 +3608,15 @@ function appendCodexTurnDivider() {
   elements.codexMessages.append(divider);
 }
 
-function createCodexMessage(role, text, messageId = '', persist = true, shouldScroll = true, attachments = []) {
+function createCodexMessage(
+  role,
+  text,
+  messageId = '',
+  persist = true,
+  shouldScroll = true,
+  attachments = [],
+  renderMath = true,
+) {
   const storedId = messageId || createCodexLocalId('message');
   if (persist) {
     const existing = codexState.messages.find((message) => message.id === storedId);
@@ -3429,12 +3648,31 @@ function createCodexMessage(role, text, messageId = '', persist = true, shouldSc
         : '提示';
   const body = document.createElement('div');
   body.className = 'codex-message-body';
-  renderCodexMessageBody(body, text);
+  renderCodexMessageBody(body, text, renderMath);
   renderCodexMessageAttachments(body, attachments);
   item.append(label, body);
   elements.codexMessages.append(item);
+  trimCodexMessageDom();
   if (shouldScroll) scrollCodexMessages();
   return item;
+}
+
+function trimCodexMessageDom() {
+  const messages = elements.codexMessages.querySelectorAll('.codex-message');
+  let excess = messages.length - CODEX_MAX_VISIBLE_MESSAGES;
+  if (excess <= 0) return;
+  for (const item of messages) {
+    if (excess <= 0) break;
+    const messageId = item.dataset.messageId;
+    if (messageId) {
+      codexState.messageNodes.delete(messageId);
+      codexState.activityNodes.delete(messageId);
+    }
+    const divider = item.previousElementSibling;
+    if (divider?.classList.contains('codex-turn-divider')) divider.remove();
+    item.remove();
+    excess -= 1;
+  }
 }
 
 function upsertCodexAssistantMessage(event) {
@@ -3442,10 +3680,10 @@ function upsertCodexAssistantMessage(event) {
   const messageId = event.messageId || `assistant-${event.sequence}`;
   let item = codexState.messageNodes.get(messageId);
   if (!item) {
-    item = createCodexMessage('assistant', event.text || '', messageId);
+    item = createCodexMessage('assistant', event.text || '', messageId, true, true, [], event.complete === true);
     codexState.messageNodes.set(messageId, item);
   } else {
-    renderCodexMessageBody(item.querySelector('.codex-message-body'), event.text || '');
+    renderCodexMessageBody(item.querySelector('.codex-message-body'), event.text || '', event.complete === true);
   }
   const storedMessage = codexState.messages.find((message) => message.id === messageId);
   if (storedMessage) {
@@ -3859,9 +4097,13 @@ function renderDiagnostics(diagnostics = []) {
 }
 
 const PDFJS_ASSET_ROOT = '/vendor/pdfjs/';
+const PDF_MAX_CANVAS_PIXELS = 8_000_000;
+const PDF_MAX_OUTPUT_SCALE = 1.5;
+const PDF_ZOOM_RENDER_DELAY = 140;
 
 function setCompileButtonRunning(running) {
   elements.compileButton.disabled = running;
+  if (elements.compilerSelect) elements.compilerSelect.disabled = running;
   elements.mainDocumentSelect.disabled = running;
   elements.sourceToPdfButton.disabled = running || !state.activePath?.toLowerCase().endsWith('.tex');
   elements.compileButton.textContent = running ? '正在保存并编译…' : '保存并编译 ';
@@ -3962,12 +4204,18 @@ function clearPdfTextLayers() {
   pdfPreviewState.textLayerBuilders = [];
 }
 
+function cancelPdfRenderTasks() {
+  for (const task of pdfPreviewState.renderTasks) task.cancel?.();
+  pdfPreviewState.renderTasks.clear();
+}
+
 function clearPdfPreview() {
   stopPdfPan();
   clearPdfAnnotations();
   pdfPreviewState.renderGeneration += 1;
   pdfPreviewState.renderSequence += 1;
   clearTimeout(pdfPreviewState.renderTimer);
+  cancelPdfRenderTasks();
   cancelAnimationFrame(pdfPreviewState.pageIndicatorFrame);
   pdfPreviewState.pageIndicatorFrame = 0;
   clearPdfTextLayers();
@@ -3997,12 +4245,14 @@ async function renderPdfPages(generation = pdfPreviewState.renderGeneration) {
   if (generation !== pdfPreviewState.renderGeneration) return;
   const renderSequence = pdfPreviewState.renderSequence + 1;
   pdfPreviewState.renderSequence = renderSequence;
+  cancelPdfRenderTasks();
   clearPdfTextLayers();
+  elements.pdfPages.replaceChildren();
   const textLayerBuilders = [];
   pdfPreviewState.textLayerBuilders = textLayerBuilders;
 
   const availableWidth = Math.max(240, elements.pdfPreview.clientWidth - 32);
-  const outputScale = Math.min(window.devicePixelRatio || 1, 2);
+  const outputScale = Math.min(window.devicePixelRatio || 1, PDF_MAX_OUTPUT_SCALE);
   const pages = document.createDocumentFragment();
   setPdfRenderStatus(`正在渲染 1 / ${pdf.numPages} 页…`);
 
@@ -4030,8 +4280,12 @@ async function renderPdfPages(generation = pdfPreviewState.renderGeneration) {
     pageShell.style.setProperty('--scale-round-x', '1px');
     pageShell.style.setProperty('--scale-round-y', '1px');
     canvas.className = 'pdf-page-canvas';
-    canvas.width = Math.max(1, Math.round(viewport.width * outputScale));
-    canvas.height = Math.max(1, Math.round(viewport.height * outputScale));
+    const pixelScale = Math.min(
+      outputScale,
+      Math.sqrt(PDF_MAX_CANVAS_PIXELS / Math.max(1, viewport.width * viewport.height)),
+    );
+    canvas.width = Math.max(1, Math.round(viewport.width * pixelScale));
+    canvas.height = Math.max(1, Math.round(viewport.height * pixelScale));
     canvas.style.width = `${cssWidth}px`;
     canvas.style.height = `${cssHeight}px`;
     canvas.setAttribute('aria-label', `PDF 第 ${pageNumber} 页`);
@@ -4043,15 +4297,26 @@ async function renderPdfPages(generation = pdfPreviewState.renderGeneration) {
     const context = canvas.getContext('2d', { alpha: false });
     const renderScaleX = canvas.width / viewport.width;
     const renderScaleY = canvas.height / viewport.height;
-    const canvasRender = page.render({
+    const renderTask = page.render({
       canvasContext: context,
       transform: [renderScaleX, 0, 0, renderScaleY, 0, 0],
       viewport,
-    }).promise;
+    });
+    pdfPreviewState.renderTasks.add(renderTask);
+    const canvasRender = renderTask.promise.finally(() => {
+      pdfPreviewState.renderTasks.delete(renderTask);
+    });
     const textRender = textLayerBuilder.render({
       viewport,
     }).catch(() => textLayer.remove());
-    await Promise.all([canvasRender, textRender]);
+    try {
+      await Promise.all([canvasRender, textRender]);
+    } catch (error) {
+      const stale = generation !== pdfPreviewState.renderGeneration
+        || renderSequence !== pdfPreviewState.renderSequence;
+      if (stale || error?.name === 'RenderingCancelledException') return;
+      throw error;
+    }
     if (generation !== pdfPreviewState.renderGeneration || renderSequence !== pdfPreviewState.renderSequence) return;
     setPdfRenderStatus(`正在渲染 ${pageNumber} / ${pdf.numPages} 页…`);
   }
@@ -4072,7 +4337,7 @@ function queuePdfRender(delay = 100, viewState = capturePdfViewState() || pdfPre
       .catch((error) => {
         setPdfRenderStatus(`PDF 渲染失败：${error.message}`, true);
       });
-  }, delay);
+  }, Math.max(0, delay));
 }
 
 function hasSourceMappedPdf() {
@@ -4149,6 +4414,9 @@ async function loadPdfPreview(source, mainFile = state.mainDocument, previewPath
   clearPdfAnnotations();
   const generation = pdfPreviewState.renderGeneration + 1;
   pdfPreviewState.renderGeneration = generation;
+  pdfPreviewState.renderSequence += 1;
+  clearTimeout(pdfPreviewState.renderTimer);
+  cancelPdfRenderTasks();
   clearPdfTextLayers();
   pdfPreviewState.loadingTask?.destroy?.();
   pdfPreviewState.document?.destroy?.();
@@ -4226,7 +4494,7 @@ function zoomPdfPreview(event) {
   event.preventDefault();
   const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
   pdfPreviewState.zoom = clamp(pdfPreviewState.zoom * factor, 0.6, 2.5);
-  queuePdfRender();
+  queuePdfRender(PDF_ZOOM_RENDER_DELAY);
 }
 
 function startPdfPan(event) {
@@ -5044,9 +5312,46 @@ elements.mainDocumentSelect.addEventListener('change', async () => {
     showToast(error.message, true);
   }
 });
+elements.compilerSelect?.addEventListener('change', async () => {
+  if (!state.activeProject) return;
+  const compilerChoice = elements.compilerSelect.value;
+  elements.compilerSelect.disabled = true;
+  try {
+    const data = await api('/api/projects', {
+      method: 'PUT',
+      body: JSON.stringify({ id: state.activeProject.id, compilerChoice }),
+    });
+    state.activeProject = data.project;
+    const config = await api('/api/config');
+    elements.compilerStatus.textContent = config.compiler || '未找到编译器';
+    elements.compilerStatus.className = `status-pill ${config.compiler ? 'ready' : 'missing'}`;
+    await loadProjects();
+    showToast(`已切换到 ${config.compiler || compilerChoice}。`);
+  } catch (error) {
+    elements.compilerSelect.value = state.activeProject.compilerChoice || 'auto';
+    showToast(error.message, true);
+  } finally {
+    elements.compilerSelect.disabled = state.compileRunning;
+  }
+});
 elements.openFolderButton.addEventListener('click', () => browseProject('folder'));
 elements.openTexButton.addEventListener('click', () => browseProject('file'));
 elements.addPathButton.addEventListener('click', addProjectByPath);
+elements.overleafSyncButton.addEventListener('click', () => openOverleafDialog());
+elements.overleafDialogClose.addEventListener('click', closeOverleafDialog);
+elements.overleafDialogCancel.addEventListener('click', closeOverleafDialog);
+elements.overleafLoginButton.addEventListener('click', startOverleafLogin);
+elements.overleafAuthRefreshButton.addEventListener('click', async () => {
+  const status = await loadOverleafStatus();
+  renderOverleafAuthStatus(status || {});
+  setOverleafDialogStatus(status?.authenticated ? '已刷新登录状态。' : '当前仍未登录 Overleaf。', !status?.authenticated);
+});
+elements.overleafForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  saveOverleafConfiguration();
+});
+elements.overleafPullButton.addEventListener('click', () => syncOverleaf('pull'));
+elements.overleafPushButton.addEventListener('click', () => syncOverleaf('push'));
 elements.projectsButton.addEventListener('click', showProjectHome);
 elements.projectSearch.addEventListener('input', () => {
   state.projectQuery = elements.projectSearch.value;
@@ -5060,6 +5365,9 @@ elements.workServiceToggle.addEventListener('change', () => setWorkServiceState(
 elements.resumeServiceButton.addEventListener('click', () => setWorkServiceState(true));
 elements.shareDialog.addEventListener('click', (event) => {
   if (event.target === elements.shareDialog) closeShareDialog();
+});
+elements.overleafDialog.addEventListener('click', (event) => {
+  if (event.target === elements.overleafDialog) closeOverleafDialog();
 });
 elements.collaboratorNameInput.addEventListener('input', () => {
   clearTimeout(collaboratorNameSaveTimer);
@@ -5109,6 +5417,10 @@ window.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Escape' && !elements.shareDialog.hidden) {
     closeShareDialog();
+    return;
+  }
+  if (event.key === 'Escape' && !elements.overleafDialog.hidden) {
+    closeOverleafDialog();
     return;
   }
   if (

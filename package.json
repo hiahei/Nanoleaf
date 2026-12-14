@@ -13,6 +13,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@openai/codex": "^0.177.4",
     "@openai/codex-sdk": "^0.165.0",
     "ace-builds": "1.44.0",
     "katex": "0.18.1",

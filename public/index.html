@@ -84,8 +84,10 @@
           <span class="collaborator-avatars" id="collaboratorList" aria-hidden="true"></span>
           <span id="collaborationLabel">仅本机</span>
         </button>
+        <label class="compiler-picker" title="选择当前项目的 LaTeX 编译器"><span class="sr-only">LaTeX 编译器</span><select id="compilerSelect" aria-label="选择 LaTeX 编译器"><option value="auto">自动（推荐）</option><option value="xelatex">XeLaTeX（中文）</option><option value="lualatex">LuaLaTeX（中文）</option><option value="pdflatex">pdfLaTeX</option></select></label>
         <span class="status-pill" id="compilerStatus">检测编译器…</span>
         <button class="button primary" id="compileButton" type="button">保存并编译 <kbd>Ctrl S</kbd></button>
+        <button class="button secondary overleaf-sync-button" id="overleafSyncButton" type="button" title="配置或同步当前项目的 Overleaf 文件">Overleaf</button>
         <label class="auto-compile" title="进入项目时编译一次；编辑后停止输入 2 秒再保存并编译">
           <input type="checkbox" id="autoCompileToggle">自动编译
         </label>
@@ -486,6 +488,45 @@
       <p>项目文件、编译与局域网接口均已锁定，主机控制器仍安全在线。</p>
       <button class="button primary" id="resumeServiceButton" type="button">恢复工作服务</button>
     </div>
+  </div>
+
+  <div class="share-dialog-backdrop" id="overleafDialog" role="dialog" aria-modal="true" aria-labelledby="overleafDialogTitle" hidden>
+    <section class="share-dialog-card overleaf-dialog-card">
+      <button class="share-dialog-close" id="overleafDialogClose" type="button" aria-label="关闭">×</button>
+      <span class="eyebrow">OVERLEAF SYNC</span>
+      <h2 id="overleafDialogTitle">连接 Overleaf</h2>
+      <p>项目名称用于定位项目，项目链接用于确认项目身份；Overleaf 登录状态决定你是否有权同步。</p>
+
+      <div class="overleaf-auth-row">
+        <div>
+          <span class="eyebrow">ACCOUNT</span>
+          <strong id="overleafAuthStatus">正在读取登录状态…</strong>
+          <small>登录状态保存在这台 Nanoleaf 主机上，会影响所有同步项目。</small>
+        </div>
+        <div class="overleaf-auth-actions">
+          <button class="button ghost" id="overleafAuthRefreshButton" type="button">刷新状态</button>
+          <button class="button secondary" id="overleafLoginButton" type="button">登录 Overleaf</button>
+        </div>
+      </div>
+
+      <form id="overleafForm" class="overleaf-form">
+        <label for="overleafProjectNameInput">
+          <span>Overleaf 项目名称</span>
+          <input id="overleafProjectNameInput" type="text" maxlength="160" autocomplete="off" placeholder="例如 Nanoleaf-Sync-Test" required>
+        </label>
+        <label for="overleafProjectUrlInput">
+          <span>项目链接</span>
+          <input id="overleafProjectUrlInput" type="url" autocomplete="off" placeholder="https://www.overleaf.com/project/..." required>
+        </label>
+        <p class="overleaf-dialog-status" id="overleafDialogStatus" aria-live="polite"></p>
+        <div class="overleaf-dialog-actions">
+          <button class="button ghost" id="overleafDialogCancel" type="button">取消</button>
+          <button class="button secondary" id="overleafSaveButton" type="submit">保存配置</button>
+          <button class="button secondary" id="overleafPullButton" type="button">拉取网页修改</button>
+          <button class="button primary" id="overleafPushButton" type="button">推送本地修改</button>
+        </div>
+      </form>
+    </section>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
