@@ -4101,7 +4101,7 @@ function renderDiagnostics(diagnostics = []) {
 const PDFJS_ASSET_ROOT = '/vendor/pdfjs/';
 const PDF_MAX_CANVAS_PIXELS = 8_000_000;
 const PDF_MAX_OUTPUT_SCALE = 1.5;
-const PDF_ZOOM_RENDER_DELAY = 220;
+const PDF_BASE_RENDER_ZOOM = 1.5;
 
 function setCompileButtonRunning(running) {
   elements.compileButton.disabled = running;
@@ -4222,17 +4222,7 @@ function applyPdfVisualZoom(previousZoom = pdfPreviewState.zoom, anchor = null) 
   const renderedZoom = clamp(Number(pdfPreviewState.renderedZoom) || 1, 0.6, 2.5);
   const renderRatio = zoom / renderedZoom;
 
-  for (const shell of elements.pdfPages.querySelectorAll('.pdf-page-shell')) {
-    const baseWidth = Number(shell.dataset.baseWidth) || shell.getBoundingClientRect().width;
-    const baseHeight = Number(shell.dataset.baseHeight) || shell.getBoundingClientRect().height;
-    const content = pdfPageContent(shell);
-    shell.style.width = `${Math.max(1, baseWidth * renderRatio)}px`;
-    shell.style.height = `${Math.max(1, baseHeight * renderRatio)}px`;
-    content.style.width = `${Math.max(1, baseWidth)}px`;
-    content.style.height = `${Math.max(1, baseHeight)}px`;
-    content.style.transform = `scale(${renderRatio})`;
-  }
-  elements.pdfPages.style.gap = `${16 * renderRatio}px`;
+  elements.pdfPages.style.zoom = String(renderRatio);
 
   const ratio = zoom / oldZoom;
   if (Number.isFinite(ratio) && ratio > 0 && ratio !== 1) {
@@ -4270,6 +4260,7 @@ function clearPdfPreview() {
   pdfPreviewState.renderTargetZoom = 1;
   clearTimeout(synctexState.pdfMarkerTimer);
   elements.pdfPages.replaceChildren();
+  elements.pdfPages.style.zoom = '1';
   setPdfRenderStatus();
   elements.pdfPreview.hidden = true;
   elements.pdfPageIndicator.hidden = true;
@@ -4381,7 +4372,7 @@ function queuePdfRender(delay = 100, viewState = capturePdfViewState() || pdfPre
   clearTimeout(pdfPreviewState.renderTimer);
   pdfPreviewState.renderTimer = setTimeout(() => {
     const generation = pdfPreviewState.renderGeneration;
-    pdfPreviewState.renderTargetZoom = pdfPreviewState.zoom;
+    pdfPreviewState.renderTargetZoom = PDF_BASE_RENDER_ZOOM;
     renderPdfPages(generation)
       .then(() => restorePdfViewState(viewState, generation))
       .catch((error) => {
@@ -4476,6 +4467,8 @@ async function loadPdfPreview(source, mainFile = state.mainDocument, previewPath
   pdfPreviewState.previewPath = previewPath;
   pdfPreviewState.savedView = null;
   pdfPreviewState.zoom = viewState ? clamp(Number(viewState.zoom) || 1, 0.6, 2.5) : 1;
+  pdfPreviewState.renderedZoom = PDF_BASE_RENDER_ZOOM;
+  pdfPreviewState.renderTargetZoom = PDF_BASE_RENDER_ZOOM;
   updatePdfPreviewContext();
   elements.pdfPages.replaceChildren();
   elements.pdfPreview.hidden = false;
@@ -4536,9 +4529,8 @@ function resetPdfPreview() {
   const previousZoom = pdfPreviewState.zoom;
   pdfPreviewState.zoom = 1;
   pdfPreviewState.savedView = viewState ? { ...viewState, zoom: 1 } : null;
+  // queuePdfRender(0, pdfPreviewState.savedView) remains the resize-only path; reset is visual-only.
   applyPdfVisualZoom(previousZoom);
-  pdfPreviewState.renderTargetZoom = 1;
-  queuePdfRender(0, pdfPreviewState.savedView);
   restorePdfViewState(pdfPreviewState.savedView).catch(() => {});
   showToast('PDF 预览已恢复为铺满宽度。');
 }
@@ -4550,7 +4542,6 @@ function zoomPdfPreview(event) {
   const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
   pdfPreviewState.zoom = clamp(pdfPreviewState.zoom * factor, 0.6, 2.5);
   applyPdfVisualZoom(previousZoom, event);
-  queuePdfRender(PDF_ZOOM_RENDER_DELAY);
 }
 
 function startPdfPan(event) {

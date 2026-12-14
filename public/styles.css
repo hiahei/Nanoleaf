@@ -2516,9 +2516,6 @@ body.resizing-panels iframe {
 
 .pdf-page-content {
   position: relative;
-  transform-origin: top left;
-  transition: transform 90ms ease-out;
-  will-change: transform;
 }
 
 .pdf-page-canvas {
