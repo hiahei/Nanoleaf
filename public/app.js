@@ -4926,6 +4926,10 @@ function cancelAutoCompile() {
 function runDueAutoCompile() {
   if (!autoCompileDue || state.compileRunning) return;
   autoCompileDue = false;
+  const hasCurrentPdf = typeof pdfPreviewState !== 'undefined'
+    && pdfPreviewState.document
+    && pdfPreviewState.mainFile === state.mainDocument;
+  if (hasCurrentPdf && !state.dirty && !state.compileStale) return;
   if (elements.autoCompileToggle.checked && state.activeProject && state.activePath
       && state.mainDocument && state.config?.service?.active !== false) {
     void compileDocument(true);
