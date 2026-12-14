@@ -2514,6 +2514,13 @@ body.resizing-panels iframe {
   transition: box-shadow 160ms ease;
 }
 
+.pdf-page-content {
+  position: relative;
+  transform-origin: top left;
+  transition: transform 90ms ease-out;
+  will-change: transform;
+}
+
 .pdf-page-canvas {
   display: block;
   background: white;

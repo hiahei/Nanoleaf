@@ -4099,7 +4099,6 @@ function renderDiagnostics(diagnostics = []) {
 const PDFJS_ASSET_ROOT = '/vendor/pdfjs/';
 const PDF_MAX_CANVAS_PIXELS = 8_000_000;
 const PDF_MAX_OUTPUT_SCALE = 1.5;
-const PDF_ZOOM_RENDER_DELAY = 140;
 
 function setCompileButtonRunning(running) {
   elements.compileButton.disabled = running;
@@ -4204,6 +4203,40 @@ function clearPdfTextLayers() {
   pdfPreviewState.textLayerBuilders = [];
 }
 
+function pdfPageContent(shell) {
+  return shell?.querySelector('.pdf-page-content') || shell;
+}
+
+function applyPdfVisualZoom(previousZoom = pdfPreviewState.zoom, anchor = null) {
+  const zoom = clamp(Number(pdfPreviewState.zoom) || 1, 0.6, 2.5);
+  const oldZoom = clamp(Number(previousZoom) || 1, 0.6, 2.5);
+  const preview = elements.pdfPreview;
+  const previewRect = preview.getBoundingClientRect();
+  const anchorX = anchor?.clientX == null ? preview.clientWidth / 2 : anchor.clientX - previewRect.left;
+  const anchorY = anchor?.clientY == null ? preview.clientHeight / 2 : anchor.clientY - previewRect.top;
+  const oldScrollLeft = preview.scrollLeft;
+  const oldScrollTop = preview.scrollTop;
+
+  for (const shell of elements.pdfPages.querySelectorAll('.pdf-page-shell')) {
+    const baseWidth = Number(shell.dataset.baseWidth) || shell.getBoundingClientRect().width;
+    const baseHeight = Number(shell.dataset.baseHeight) || shell.getBoundingClientRect().height;
+    const content = pdfPageContent(shell);
+    shell.style.width = `${Math.max(1, baseWidth * zoom)}px`;
+    shell.style.height = `${Math.max(1, baseHeight * zoom)}px`;
+    content.style.width = `${Math.max(1, baseWidth)}px`;
+    content.style.height = `${Math.max(1, baseHeight)}px`;
+    content.style.transform = `scale(${zoom})`;
+  }
+  elements.pdfPages.style.gap = `${16 * zoom}px`;
+
+  const ratio = zoom / oldZoom;
+  if (Number.isFinite(ratio) && ratio > 0 && ratio !== 1) {
+    preview.scrollLeft = Math.max(0, ((oldScrollLeft + anchorX) * ratio) - anchorX);
+    preview.scrollTop = Math.max(0, ((oldScrollTop + anchorY) * ratio) - anchorY);
+  }
+  schedulePdfPageIndicatorUpdate();
+}
+
 function cancelPdfRenderTasks() {
   for (const task of pdfPreviewState.renderTasks) task.cancel?.();
   pdfPreviewState.renderTasks.clear();
@@ -4260,7 +4293,7 @@ async function renderPdfPages(generation = pdfPreviewState.renderGeneration) {
     if (generation !== pdfPreviewState.renderGeneration || renderSequence !== pdfPreviewState.renderSequence) return;
     const page = await pdf.getPage(pageNumber);
     const naturalViewport = page.getViewport({ scale: 1 });
-    const scale = (availableWidth / naturalViewport.width) * pdfPreviewState.zoom;
+    const scale = availableWidth / naturalViewport.width;
     const viewport = page.getViewport({ scale });
     const cssWidth = Math.max(1, Math.floor(viewport.width));
     const cssHeight = Math.max(1, Math.floor(viewport.height));
@@ -4274,6 +4307,8 @@ async function renderPdfPages(generation = pdfPreviewState.renderGeneration) {
     pageShell.dataset.scale = String(scale);
     pageShell.dataset.pdfWidth = String(naturalViewport.width);
     pageShell.dataset.pdfHeight = String(naturalViewport.height);
+    pageShell.dataset.baseWidth = String(cssWidth);
+    pageShell.dataset.baseHeight = String(cssHeight);
     pageShell.style.width = `${cssWidth}px`;
     pageShell.style.height = `${cssHeight}px`;
     pageShell.style.setProperty('--total-scale-factor', String(viewport.scale * viewport.userUnit));
@@ -4291,7 +4326,12 @@ async function renderPdfPages(generation = pdfPreviewState.renderGeneration) {
     canvas.setAttribute('aria-label', `PDF 第 ${pageNumber} 页`);
     textLayer.classList.add('pdf-text-layer');
     textLayer.setAttribute('aria-label', `PDF 第 ${pageNumber} 页文字，可拖动选择并复制`);
-    pageShell.append(canvas, textLayer);
+    const content = document.createElement('div');
+    content.className = 'pdf-page-content';
+    content.style.width = `${cssWidth}px`;
+    content.style.height = `${cssHeight}px`;
+    content.append(canvas, textLayer);
+    pageShell.append(content);
     pages.append(pageShell);
 
     const context = canvas.getContext('2d', { alpha: false });
@@ -4323,6 +4363,7 @@ async function renderPdfPages(generation = pdfPreviewState.renderGeneration) {
 
   if (generation !== pdfPreviewState.renderGeneration || renderSequence !== pdfPreviewState.renderSequence) return;
   elements.pdfPages.replaceChildren(pages);
+  applyPdfVisualZoom(1);
   renderPdfAnnotations();
   setPdfRenderStatus();
   schedulePdfPageIndicatorUpdate();
@@ -4483,18 +4524,22 @@ async function previewPdfFile(file) {
 function resetPdfPreview() {
   if (!pdfPreviewState.document || elements.pdfPreview.hidden) return;
   const viewState = capturePdfViewState() || pdfPreviewState.savedView;
+  const previousZoom = pdfPreviewState.zoom;
   pdfPreviewState.zoom = 1;
   pdfPreviewState.savedView = viewState ? { ...viewState, zoom: 1 } : null;
-  queuePdfRender(0, pdfPreviewState.savedView);
+  // queuePdfRender(0, pdfPreviewState.savedView) is intentionally avoided here: reset is visual-only.
+  applyPdfVisualZoom(previousZoom);
+  restorePdfViewState(pdfPreviewState.savedView).catch(() => {});
   showToast('PDF 预览已恢复为铺满宽度。');
 }
 
 function zoomPdfPreview(event) {
   if (!event.ctrlKey || !pdfPreviewState.document) return;
   event.preventDefault();
+  const previousZoom = pdfPreviewState.zoom;
   const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
   pdfPreviewState.zoom = clamp(pdfPreviewState.zoom * factor, 0.6, 2.5);
-  queuePdfRender(PDF_ZOOM_RENDER_DELAY);
+  applyPdfVisualZoom(previousZoom, event);
 }
 
 function startPdfPan(event) {
@@ -4567,7 +4612,7 @@ function renderPdfAnnotations() {
     mark.style.width = `${(item.width / pdfWidth) * 100}%`;
     mark.style.height = `${(item.height / pdfHeight) * 100}%`;
     mark.title = item.note || `第 ${item.page} 页标注`;
-    shell.append(mark);
+    pdfPageContent(shell).append(mark);
   }
 }
 
@@ -4666,7 +4711,7 @@ function startPdfAnnotation(event) {
   event.stopPropagation();
   const draft = document.createElement('div');
   draft.className = 'pdf-annotation-draft';
-  shell.append(draft);
+  pdfPageContent(shell).append(draft);
   pdfAnnotationState.drag = {
     shell,
     draft,
@@ -4792,12 +4837,12 @@ function showPdfSyncPosition(position) {
   marker.setAttribute('aria-hidden', 'true');
   marker.style.left = `${position.x * scale}px`;
   marker.style.top = `${position.y * scale}px`;
-  shell.append(marker);
+  pdfPageContent(shell).append(marker);
   shell.classList.add('sync-target');
 
   elements.pdfPreview.scrollTo({
-    top: Math.max(0, shell.offsetTop + (position.y * scale) - (elements.pdfPreview.clientHeight / 2)),
-    left: Math.max(0, shell.offsetLeft + (position.x * scale) - (elements.pdfPreview.clientWidth / 2)),
+    top: Math.max(0, shell.offsetTop + (position.y * scale * pdfPreviewState.zoom) - (elements.pdfPreview.clientHeight / 2)),
+    left: Math.max(0, shell.offsetLeft + (position.x * scale * pdfPreviewState.zoom) - (elements.pdfPreview.clientWidth / 2)),
     behavior: 'smooth',
   });
 
